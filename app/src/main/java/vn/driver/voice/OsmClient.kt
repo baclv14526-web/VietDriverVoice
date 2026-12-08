@@ -1,11 +1,15 @@
 package vn.driver.voice
 
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -13,7 +17,15 @@ import kotlin.math.min
 data class Place(val name: String, val distanceM: Double)
 data class Reverse(val road: String?, val ward: String?)
 
-/** Truy vấn OpenStreetMap: Overpass (đường, địa danh) và Nominatim (đường dự phòng, phường). */
+class HttpException(val code: Int, val retryAfterMs: Long?, message: String) : IOException(message)
+
+/**
+ * Truy vấn OpenStreetMap theo hướng TIẾT KIỆM số lần gọi:
+ *  - Tải dữ liệu theo "ô" (tile ~1 km) rồi tính tên đường/địa danh ngay trên máy.
+ *  - Ô dữ liệu lưu bộ nhớ + ổ đĩa (30 ngày): đứng yên hoặc đi lại tuyến quen thuộc = 0 lần gọi.
+ *  - Tên phường cache theo ô nhỏ (90 ngày).
+ *  - Giãn cách tối thiểu giữa các lần gọi, tự "nghỉ" máy chủ lỗi (backoff tăng dần, tôn trọng Retry-After).
+ */
 object OsmClient {
     private const val UA = "VietDriverVoice/1.0 (Android; contact: driver-voice-app)"
     private val OVERPASS = listOf(
@@ -21,15 +33,92 @@ object OsmClient {
         "https://overpass.kumi.systems/api/interpreter",
         "https://overpass.private.coffee/api/interpreter"
     )
+    private const val NOMINATIM = "nominatim.openstreetmap.org"
 
-    private fun request(url: String, body: String? = null): String {
+    // Kích thước ô (độ). Lề phải >= bán kính tìm kiếm (300 m đường, 500 m địa danh)
+    private const val TILE = 0.01
+    private const val ROAD_MARGIN = 0.0035
+    private const val POI_MARGIN = 0.0055
+    private const val WARD_TILE = 0.004
+
+    private const val DAY = 24L * 3600 * 1000
+    private const val ROAD_TTL = 30 * DAY
+    private const val WARD_TTL = 90 * DAY
+    private const val OVERPASS_GAP_MS = 2000L
+    private const val NOMINATIM_GAP_MS = 1100L
+
+    private var cacheDir: File? = null
+    private val mem = object : LinkedHashMap<String, Any>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any>?): Boolean = size > 10
+    }
+    private val blockedUntil = HashMap<String, Long>()
+    private val fails = HashMap<String, Int>()
+    private val lastReq = HashMap<String, Long>()
+
+    @Synchronized
+    fun init(dir: File) {
+        val d = File(dir, "osm").apply { mkdirs() }
+        cacheDir = d
+        // Dọn cache cũ quá 90 ngày, giữ tối đa 200 file
+        val files = d.listFiles()?.sortedBy { it.lastModified() } ?: return
+        val now = System.currentTimeMillis()
+        files.forEach { if (now - it.lastModified() > WARD_TTL) it.delete() }
+        d.listFiles()?.sortedBy { it.lastModified() }?.let { l ->
+            if (l.size > 200) l.take(l.size - 200).forEach { it.delete() }
+        }
+    }
+
+    // ---------- Cache ổ đĩa ----------
+    private fun readDisk(key: String, ttl: Long): String? {
+        val f = File(cacheDir ?: return null, "$key.gz")
+        if (!f.exists() || System.currentTimeMillis() - f.lastModified() > ttl) return null
+        return try {
+            GZIPInputStream(f.inputStream()).bufferedReader().use { it.readText() }
+        } catch (e: Exception) {
+            f.delete(); null
+        }
+    }
+
+    private fun writeDisk(key: String, text: String) {
+        val d = cacheDir ?: return
+        try {
+            GZIPOutputStream(File(d, "$key.gz").outputStream()).bufferedWriter().use { it.write(text) }
+        } catch (_: Exception) {}
+    }
+
+    private fun readJson(key: String, ttl: Long): JSONObject? =
+        try { readDisk(key, ttl)?.let { JSONObject(it) } } catch (e: Exception) { null }
+
+    // ---------- Mạng: giãn cách, backoff ----------
+    private fun now() = System.currentTimeMillis()
+
+    private fun throttle(host: String, gap: Long) {
+        val wait = (lastReq[host] ?: 0L) + gap - now()
+        if (wait > 0) Thread.sleep(wait)
+        lastReq[host] = now()
+    }
+
+    private fun markOk(key: String) { fails.remove(key); blockedUntil.remove(key) }
+
+    private fun markFail(key: String, retryAfterMs: Long?) {
+        val n = (fails[key] ?: 0) + 1
+        fails[key] = n
+        // 60s, 120s, 240s ... tối đa 15 phút (hoặc theo Retry-After của máy chủ)
+        val backoff = retryAfterMs ?: min(15 * 60_000L, 60_000L shl min(n - 1, 4))
+        blockedUntil[key] = now() + backoff
+    }
+
+    private fun request(url: String, body: String? = null, readTimeout: Int = 12000): String {
+        val host = URL(url).host
+        throttle(host, if (host == NOMINATIM) NOMINATIM_GAP_MS else OVERPASS_GAP_MS)
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.connectTimeout = 6000
-            c.readTimeout = 12000
+            c.readTimeout = readTimeout
             c.setRequestProperty("User-Agent", UA)
             c.setRequestProperty("Accept", "application/json")
             c.setRequestProperty("Accept-Language", "vi")
+            // Không tự đặt Accept-Encoding: Android tự bật gzip và giải nén, tiết kiệm dữ liệu
             if (body != null) {
                 c.requestMethod = "POST"
                 c.doOutput = true
@@ -39,30 +128,44 @@ object OsmClient {
                 }
             }
             val code = c.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code (${URL(url).host})")
+            if (code !in 200..299) {
+                val ra = c.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.times(1000)
+                throw HttpException(code, ra, "HTTP $code ($host)")
+            }
             return c.inputStream.bufferedReader().use { it.readText() }
         } finally {
             c.disconnect()
         }
     }
 
-    /** Thử lần lượt nhiều máy chủ Overpass, máy chủ nào lỗi thì chuyển sang máy chủ kế. */
+    /** Gọi Overpass: bỏ qua máy chủ đang "nghỉ", lỗi thì sang máy chủ khác, trả về JSON đã kiểm tra. */
     private fun overpass(query: String): JSONObject {
         var last: Exception? = null
+        var tried = 0
+        val deadline = now() + 50_000
         for (ep in OVERPASS) {
+            if (now() < (blockedUntil[ep] ?: 0L)) continue
+            if (tried > 0 && now() > deadline) break
+            tried++
             try {
                 val host = URL(ep).host
-                val text = request(ep, query).trim()
+                val text = request(ep, query, 30000).trim()
                 // Khi quá tải, Overpass có thể trả về HTML/XML (vẫn HTTP 200) thay vì JSON
                 if (!text.startsWith("{")) throw IOException("$host quá tải (trả về dữ liệu không phải JSON)")
                 val json = JSONObject(text)
                 val remark = json.optString("remark")
                 val empty = (json.optJSONArray("elements")?.length() ?: 0) == 0
                 if (remark.isNotEmpty() && empty) throw IOException("$host: ${remark.take(80)}")
+                markOk(ep)
                 return json
             } catch (e: Exception) {
+                markFail(ep, (e as? HttpException)?.retryAfterMs)
                 last = e
             }
+        }
+        if (tried == 0) {
+            val soonest = OVERPASS.mapNotNull { blockedUntil[it] }.minOrNull() ?: now()
+            throw IOException("Overpass đang tạm nghỉ, thử lại sau ${max(0L, (soonest - now()) / 1000)} giây")
         }
         throw last ?: IOException("Overpass lỗi")
     }
@@ -81,86 +184,155 @@ object OsmClient {
         return hypot(ax + t * dx, ay + t * dy)
     }
 
-    private fun distPoint(lat: Double, lon: Double, pLat: Double, pLon: Double): Double =
-        distToSegment(lat, lon, pLat, pLon, pLat, pLon)
+    // ---------- Ô dữ liệu đường ----------
+    private class Road(val name: String, val pts: DoubleArray)   // lat0,lon0,lat1,lon1,...
+    private class Poi(val name: String, val lat: Double, val lon: Double)
 
-    // ---------- Đường gần nhất ----------
-    fun nearestRoad(lat: Double, lon: Double, radius: Int = 300): Place? {
-        val q = "[out:json][timeout:15];" +
-            "way(around:$radius,$lat,$lon)[\"highway\"][\"name\"]" +
-            "[\"highway\"!~\"footway|path|steps|cycleway|pedestrian|track|corridor|bridleway|proposed|construction|platform\"];" +
-            "out tags geom;"
-        val els = overpass(q).getJSONArray("elements")
-        var best: Place? = null
-        for (i in 0 until els.length()) {
-            val e = els.getJSONObject(i)
-            val name = e.optJSONObject("tags")?.optString("name").orEmpty()
-            val g = e.optJSONArray("geometry") ?: continue
+    private fun tileIdx(v: Double, size: Double) = floor(v / size).toInt()
+
+    @Suppress("UNCHECKED_CAST")
+    private fun roadTile(lat: Double, lon: Double): List<Road> {
+        val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
+        val key = "r_${ty}_$tx"
+        (mem[key] as? List<Road>)?.let { return it }
+        val json = readJson(key, ROAD_TTL) ?: run {
+            val s = ty * TILE - ROAD_MARGIN; val w = tx * TILE - ROAD_MARGIN
+            val n = (ty + 1) * TILE + ROAD_MARGIN; val e = (tx + 1) * TILE + ROAD_MARGIN
+            val q = "[out:json][timeout:25];" +
+                "way[\"highway\"][\"name\"]" +
+                "[\"highway\"!~\"footway|path|steps|cycleway|pedestrian|track|corridor|bridleway|proposed|construction|platform\"]" +
+                "($s,$w,$n,$e);out tags geom;"
+            overpass(q).also { writeDisk(key, it.toString()) }
+        }
+        val roads = ArrayList<Road>()
+        val els = json.optJSONArray("elements")
+        if (els != null) for (i in 0 until els.length()) {
+            val el = els.getJSONObject(i)
+            val name = el.optJSONObject("tags")?.optString("name").orEmpty()
+            val g = el.optJSONArray("geometry") ?: continue
             if (name.isEmpty()) continue
-            val pts = ArrayList<DoubleArray>()
+            val pts = ArrayList<Double>()
             for (j in 0 until g.length()) {
                 val p = g.optJSONObject(j) ?: continue
-                pts.add(doubleArrayOf(p.getDouble("lat"), p.getDouble("lon")))
+                pts.add(p.getDouble("lat")); pts.add(p.getDouble("lon"))
             }
-            if (pts.isEmpty()) continue
-            var d = Double.MAX_VALUE
-            if (pts.size == 1) {
-                d = distPoint(lat, lon, pts[0][0], pts[0][1])
+            if (pts.size >= 2) roads.add(Road(name, pts.toDoubleArray()))
+        }
+        mem[key] = roads
+        return roads
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun poiTile(lat: Double, lon: Double): List<Poi> {
+        val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
+        val key = "l_${ty}_$tx"
+        (mem[key] as? List<Poi>)?.let { return it }
+        val json = readJson(key, ROAD_TTL) ?: run {
+            val s = ty * TILE - POI_MARGIN; val w = tx * TILE - POI_MARGIN
+            val n = (ty + 1) * TILE + POI_MARGIN; val e = (tx + 1) * TILE + POI_MARGIN
+            val b = "($s,$w,$n,$e)"
+            val q = "[out:json][timeout:25];(" +
+                "nwr[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|marketplace|library|theatre|cinema|bus_station|fuel\"]$b;" +
+                "nwr[\"name\"][\"tourism\"~\"attraction|museum|hotel|gallery|viewpoint\"]$b;" +
+                "nwr[\"name\"][\"historic\"]$b;" +
+                "nwr[\"name\"][\"office\"=\"government\"]$b;" +
+                "nwr[\"name\"][\"leisure\"~\"park|stadium\"]$b;" +
+                "nwr[\"name\"][\"building\"~\"hospital|school|university|public|government|civic|commercial|retail|hotel\"]$b;" +
+                ");out tags center;"
+            overpass(q).also { writeDisk(key, it.toString()) }
+        }
+        val pois = ArrayList<Poi>()
+        val els = json.optJSONArray("elements")
+        if (els != null) for (i in 0 until els.length()) {
+            val el = els.getJSONObject(i)
+            val name = el.optJSONObject("tags")?.optString("name").orEmpty()
+            if (name.isEmpty()) continue
+            if (el.has("lat")) {
+                pois.add(Poi(name, el.getDouble("lat"), el.getDouble("lon")))
             } else {
-                for (j in 0 until pts.size - 1) {
-                    d = min(d, distToSegment(lat, lon, pts[j][0], pts[j][1], pts[j + 1][0], pts[j + 1][1]))
+                val c = el.optJSONObject("center") ?: continue
+                pois.add(Poi(name, c.getDouble("lat"), c.getDouble("lon")))
+            }
+        }
+        mem[key] = pois
+        return pois
+    }
+
+    // ---------- API công khai ----------
+    /** Đường có tên gần nhất trong bán kính (<= 300 m). Chỉ gọi mạng khi chưa có dữ liệu ô này. */
+    @Synchronized
+    fun nearestRoad(lat: Double, lon: Double, radius: Int = 300): Place? {
+        var best: Place? = null
+        for (r in roadTile(lat, lon)) {
+            var d = Double.MAX_VALUE
+            if (r.pts.size == 2) {
+                d = distToSegment(lat, lon, r.pts[0], r.pts[1], r.pts[0], r.pts[1])
+            } else {
+                var i = 0
+                while (i + 3 < r.pts.size) {
+                    d = min(d, distToSegment(lat, lon, r.pts[i], r.pts[i + 1], r.pts[i + 2], r.pts[i + 3]))
+                    i += 2
                 }
             }
             val cur = best
-            if (d <= radius && (cur == null || d < cur.distanceM)) best = Place(name, d)
+            if (d <= radius && (cur == null || d < cur.distanceM)) best = Place(r.name, d)
         }
         return best
     }
 
-    // ---------- Địa danh nổi tiếng gần nhất ----------
+    /** Địa danh nổi tiếng gần nhất (<= 500 m). */
+    @Synchronized
     fun nearestLandmark(lat: Double, lon: Double, radius: Int = 500): Place? {
-        val a = "(around:$radius,$lat,$lon)"
-        val q = "[out:json][timeout:15];(" +
-            "nwr$a[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|marketplace|library|theatre|cinema|bus_station|fuel\"];" +
-            "nwr$a[\"name\"][\"tourism\"~\"attraction|museum|hotel|gallery|viewpoint\"];" +
-            "nwr$a[\"name\"][\"historic\"];" +
-            "nwr$a[\"name\"][\"office\"=\"government\"];" +
-            "nwr$a[\"name\"][\"leisure\"~\"park|stadium\"];" +
-            "nwr$a[\"name\"][\"building\"~\"hospital|school|university|public|government|civic|commercial|retail|hotel\"];" +
-            ");out tags center;"
-        val els = overpass(q).getJSONArray("elements")
         var best: Place? = null
-        for (i in 0 until els.length()) {
-            val e = els.getJSONObject(i)
-            val name = e.optJSONObject("tags")?.optString("name").orEmpty()
-            if (name.isEmpty()) continue
-            val pLat: Double; val pLon: Double
-            if (e.has("lat")) {
-                pLat = e.getDouble("lat"); pLon = e.getDouble("lon")
-            } else {
-                val c = e.optJSONObject("center") ?: continue
-                pLat = c.getDouble("lat"); pLon = c.getDouble("lon")
-            }
-            val d = distPoint(lat, lon, pLat, pLon)
+        for (p in poiTile(lat, lon)) {
+            val d = distToSegment(lat, lon, p.lat, p.lon, p.lat, p.lon)
             val cur = best
-            if (cur == null || d < cur.distanceM) best = Place(name, d)
+            if (d <= radius && (cur == null || d < cur.distanceM)) best = Place(p.name, d)
         }
         return best
     }
 
-    // ---------- Nominatim: tên đường (dự phòng) + tên phường ----------
+    private fun wardKey(lat: Double, lon: Double) = "w_${tileIdx(lat, WARD_TILE)}_${tileIdx(lon, WARD_TILE)}"
+
+    private fun putWard(lat: Double, lon: Double, ward: String?) {
+        val key = wardKey(lat, lon)
+        val v = ward ?: "-"
+        mem[key] = v
+        writeDisk(key, v)
+    }
+
+    /** Tên phường: cache theo ô ~440 m trong 90 ngày, hầu như không gọi Nominatim. */
+    @Synchronized
+    fun ward(lat: Double, lon: Double): String? {
+        val key = wardKey(lat, lon)
+        (mem[key] as? String)?.let { return it.takeIf { v -> v != "-" } }
+        readDisk(key, WARD_TTL)?.let { mem[key] = it; return it.takeIf { v -> v != "-" } }
+        return reverse(lat, lon).ward
+    }
+
+    /** Nominatim: chỉ dùng làm nguồn dự phòng khi Overpass lỗi, hoặc để lấy tên phường lần đầu. */
+    @Synchronized
     fun reverse(lat: Double, lon: Double): Reverse {
-        val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17" +
-            "&addressdetails=1&accept-language=vi&lat=$lat&lon=$lon"
-        val text = request(url).trim()
-        if (!text.startsWith("{")) throw IOException("Nominatim trả về dữ liệu lỗi")
-        val addr = JSONObject(text).optJSONObject("address") ?: return Reverse(null, null)
-        val road = addr.optString("road").takeIf { it.isNotEmpty() }
-        var ward: String? = null
-        for (key in listOf("suburb", "quarter", "village", "town", "city_district", "neighbourhood")) {
-            val v = addr.optString(key)
-            if (v.isNotEmpty()) { ward = v; break }
+        val until = blockedUntil[NOMINATIM] ?: 0L
+        if (now() < until) throw IOException("Nominatim đang tạm nghỉ, thử lại sau ${(until - now()) / 1000} giây")
+        try {
+            val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17" +
+                "&addressdetails=1&accept-language=vi&lat=$lat&lon=$lon"
+            val text = request(url).trim()
+            if (!text.startsWith("{")) throw IOException("Nominatim trả về dữ liệu lỗi")
+            markOk(NOMINATIM)
+            val addr = JSONObject(text).optJSONObject("address") ?: return Reverse(null, null)
+            val road = addr.optString("road").takeIf { it.isNotEmpty() }
+            var ward: String? = null
+            for (k in listOf("suburb", "quarter", "village", "town", "city_district", "neighbourhood")) {
+                val v = addr.optString(k)
+                if (v.isNotEmpty()) { ward = v; break }
+            }
+            putWard(lat, lon, ward)
+            return Reverse(road, ward)
+        } catch (e: Exception) {
+            markFail(NOMINATIM, (e as? HttpException)?.retryAfterMs)
+            throw e
         }
-        return Reverse(road, ward)
     }
 }

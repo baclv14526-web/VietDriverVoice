@@ -48,8 +48,6 @@ class LocationService : Service() {
         const val TICK_INTERVAL_MS = 30_000L       // 30 giây gửi định vị 1 lần
         const val REQUEST_INTERVAL_MS = 15_000L    // các nguồn vị trí cập nhật nền thường xuyên hơn để luôn có vị trí mới
         const val SPEAK_INTERVAL_MS = 55_000L      // ~1 phút đọc 1 lần (trừ sai số)
-        const val CACHE_RADIUS_M = 50f             // đứng yên/di chuyển ít: dùng lại kết quả cũ, khỏi gọi OSM
-        const val CACHE_TTL_MS = 10 * 60_000L
         const val MAX_AGE_MS = 120_000L            // vị trí cũ hơn 2 phút thì bỏ
         const val MAX_ACCURACY_M = 1000f           // sai số lớn hơn thì không đọc
         const val ROAD_RADIUS_M = 300
@@ -80,9 +78,6 @@ class LocationService : Service() {
     @Volatile private var gotLiveFix = false
     @Volatile private var forceSpeak = false
     @Volatile private var lastSpoken = 0L
-    private var cache: Cached? = null
-
-    private class Cached(val lat: Double, val lon: Double, val time: Long, val text: String, val warn: String?)
 
     private val locListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -103,6 +98,7 @@ class LocationService : Service() {
     override fun onCreate() {
         super.onCreate()
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        OsmClient.init(cacheDir)
         tts = TextToSpeech(this) { st ->
             if (st == TextToSpeech.SUCCESS) {
                 val r = tts.setLanguage(Locale("vi", "VN"))
@@ -237,17 +233,7 @@ class LocationService : Service() {
             }
             forceSpeak = false
 
-            val c = cache
-            val now = System.currentTimeMillis()
-            val dist = FloatArray(1)
-            if (c != null) Location.distanceBetween(loc.latitude, loc.longitude, c.lat, c.lon, dist)
-            val (text, warn) = if (c != null && dist[0] < CACHE_RADIUS_M && now - c.time < CACHE_TTL_MS) {
-                Pair(c.text, c.warn)
-            } else {
-                buildMessage(loc.latitude, loc.longitude, acc).also { r ->
-                    r.first?.let { cache = Cached(loc.latitude, loc.longitude, now, it, r.second) }
-                }
-            }
+            val (text, warn) = buildMessage(loc.latitude, loc.longitude, acc)
             if (text == null) {
                 update { it.copy(headline = "Chưa xác định được tên đường", detail = "Không có dữ liệu OSM quanh vị trí này", warning = warn) }
                 return
@@ -266,8 +252,9 @@ class LocationService : Service() {
     /** Trả về (câu đọc, cảnh báo nếu phải dùng nguồn dự phòng). */
     private fun buildMessage(lat: Double, lon: Double, acc: Float): Pair<String?, String?> {
         var warn: String? = null
-        var overpassOk = true
+        var osmOk = true
 
+        // Dữ liệu đường tải theo ô và lưu cache: hầu hết các lần gọi này không tốn request nào
         try {
             OsmClient.nearestRoad(lat, lon, ROAD_RADIUS_M)?.let {
                 val name = roadName(it.name)
@@ -275,21 +262,25 @@ class LocationService : Service() {
                 return Pair(msg, null)
             }
         } catch (e: Exception) {
-            overpassOk = false
-            warn = "Máy chủ Overpass đang quá tải, đang dùng nguồn dự phòng (${e.message?.take(60)})"
+            osmOk = false
+            warn = "Overpass lỗi/quá tải, dùng nguồn dự phòng (${e.message?.take(60)})"
         }
 
-        if (overpassOk) {
+        if (osmOk) {
             try {
                 OsmClient.nearestLandmark(lat, lon, LANDMARK_RADIUS_M)?.let { return Pair("Gần ${it.name}", null) }
             } catch (e: Exception) {
-                warn = "Máy chủ Overpass đang quá tải, đang dùng nguồn dự phòng (${e.message?.take(60)})"
+                warn = "Overpass lỗi/quá tải (${e.message?.take(60)})"
             }
         }
 
-        val rev = OsmClient.reverse(lat, lon)   // lỗi mạng thì ném ra để hiển thị
-        if (!overpassOk) rev.road?.let { return Pair("Gần ${roadName(it)}", warn) }
-        rev.ward?.let { return Pair("Bạn đang ở $it", warn) }
+        if (!osmOk) {
+            val rev = OsmClient.reverse(lat, lon)   // lỗi mạng thì ném ra để hiển thị
+            rev.road?.let { return Pair("Gần ${roadName(it)}", warn) }
+            rev.ward?.let { return Pair("Bạn đang ở $it", warn) }
+            return Pair(null, warn)
+        }
+        OsmClient.ward(lat, lon)?.let { return Pair("Bạn đang ở $it", warn) }
         return Pair(null, warn)
     }
 
