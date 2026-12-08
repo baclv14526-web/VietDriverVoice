@@ -11,37 +11,42 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class Place(val name: String, val distanceM: Double)
+data class Reverse(val road: String?, val ward: String?)
 
-/** Truy vấn OpenStreetMap: Overpass (đường, địa danh) và Nominatim (phường). */
+/** Truy vấn OpenStreetMap: Overpass (đường, địa danh) và Nominatim (đường dự phòng, phường). */
 object OsmClient {
-    private const val UA = "VietDriverVoice/1.0 (Android)"
+    private const val UA = "VietDriverVoice/1.0 (Android; contact: driver-voice-app)"
     private val OVERPASS = listOf(
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter"
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter"
     )
 
     private fun request(url: String, body: String? = null): String {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
-            c.connectTimeout = 8000
-            c.readTimeout = 15000
+            c.connectTimeout = 6000
+            c.readTimeout = 12000
             c.setRequestProperty("User-Agent", UA)
+            c.setRequestProperty("Accept", "application/json")
             c.setRequestProperty("Accept-Language", "vi")
             if (body != null) {
                 c.requestMethod = "POST"
                 c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
                 c.outputStream.use {
                     it.write(("data=" + URLEncoder.encode(body, "UTF-8")).toByteArray())
                 }
             }
-            if (c.responseCode !in 200..299) throw IOException("HTTP ${c.responseCode}")
+            val code = c.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code (${URL(url).host})")
             return c.inputStream.bufferedReader().use { it.readText() }
         } finally {
             c.disconnect()
         }
     }
 
+    /** Thử lần lượt nhiều máy chủ Overpass, máy chủ nào lỗi thì chuyển sang máy chủ kế. */
     private fun overpass(query: String): JSONObject {
         var last: Exception? = null
         for (ep in OVERPASS) {
@@ -73,7 +78,7 @@ object OsmClient {
 
     // ---------- Đường gần nhất ----------
     fun nearestRoad(lat: Double, lon: Double, radius: Int = 300): Place? {
-        val q = "[out:json][timeout:10];" +
+        val q = "[out:json][timeout:15];" +
             "way(around:$radius,$lat,$lon)[\"highway\"][\"name\"]" +
             "[\"highway\"!~\"footway|path|steps|cycleway|pedestrian|track|corridor|bridleway|proposed|construction|platform\"];" +
             "out tags geom;"
@@ -107,7 +112,7 @@ object OsmClient {
     // ---------- Địa danh nổi tiếng gần nhất ----------
     fun nearestLandmark(lat: Double, lon: Double, radius: Int = 500): Place? {
         val a = "(around:$radius,$lat,$lon)"
-        val q = "[out:json][timeout:10];(" +
+        val q = "[out:json][timeout:15];(" +
             "nwr$a[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|marketplace|library|theatre|cinema|bus_station|fuel\"];" +
             "nwr$a[\"name\"][\"tourism\"~\"attraction|museum|hotel|gallery|viewpoint\"];" +
             "nwr$a[\"name\"][\"historic\"];" +
@@ -135,15 +140,17 @@ object OsmClient {
         return best
     }
 
-    // ---------- Tên phường (Nominatim) ----------
-    fun wardName(lat: Double, lon: Double): String? {
-        val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16" +
+    // ---------- Nominatim: tên đường (dự phòng) + tên phường ----------
+    fun reverse(lat: Double, lon: Double): Reverse {
+        val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17" +
             "&addressdetails=1&accept-language=vi&lat=$lat&lon=$lon"
-        val addr = JSONObject(request(url)).optJSONObject("address") ?: return null
+        val addr = JSONObject(request(url)).optJSONObject("address") ?: return Reverse(null, null)
+        val road = addr.optString("road").takeIf { it.isNotEmpty() }
+        var ward: String? = null
         for (key in listOf("suburb", "quarter", "village", "town", "city_district", "neighbourhood")) {
             val v = addr.optString(key)
-            if (v.isNotEmpty()) return v
+            if (v.isNotEmpty()) { ward = v; break }
         }
-        return null
+        return Reverse(road, ward)
     }
 }

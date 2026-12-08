@@ -1,75 +1,146 @@
 package vn.driver.voice
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
-import android.view.Gravity
-import android.widget.Button
-import android.widget.LinearLayout
+import android.content.res.ColorStateList
+import android.view.View
 import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var status: TextView
+    private lateinit var tvPill: TextView
+    private lateinit var tvHeadline: TextView
+    private lateinit var tvDetail: TextView
+    private lateinit var tvWarning: TextView
+    private lateinit var tvSource: TextView
+    private lateinit var tvAccuracy: TextView
+    private lateinit var btnToggle: MaterialButton
+    private lateinit var btnReadNow: MaterialButton
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
+        tvPill = findViewById(R.id.tvPill)
+        tvHeadline = findViewById(R.id.tvHeadline)
+        tvDetail = findViewById(R.id.tvDetail)
+        tvWarning = findViewById(R.id.tvWarning)
+        tvSource = findViewById(R.id.tvSource)
+        tvAccuracy = findViewById(R.id.tvAccuracy)
+        btnToggle = findViewById(R.id.btnToggle)
+        btnReadNow = findViewById(R.id.btnReadNow)
+
+        btnToggle.setOnClickListener {
+            if (LocationService.state.running) {
+                stopService(Intent(this, LocationService::class.java))
+            } else {
+                startReading()
+            }
         }
-        status = TextView(this).apply { textSize = 20f; gravity = Gravity.CENTER; text = LocationService.lastStatus }
-        val start = Button(this).apply { text = "Bắt đầu"; setOnClickListener { startReading() } }
-        val stop = Button(this).apply { text = "Dừng"; setOnClickListener { stopService(Intent(this@MainActivity, LocationService::class.java)) } }
-        val voice = Button(this).apply { text = "Cài giọng tiếng Việt"; setOnClickListener { installVoice() } }
-        listOf(status, start, stop, voice).forEach { root.addView(it) }
-        setContentView(root)
+        btnReadNow.setOnClickListener {
+            startService(Intent(this, LocationService::class.java).setAction(LocationService.ACTION_READ_NOW))
+        }
+        findViewById<View>(R.id.btnVoice).setOnClickListener { installVoice() }
+
+        render(LocationService.state)
     }
 
     override fun onResume() {
         super.onResume()
-        LocationService.onStatus = { s -> runOnUiThread { status.text = s } }
-        status.text = LocationService.lastStatus
+        LocationService.listener = { s -> runOnUiThread { render(s) } }
+        render(LocationService.state)
     }
 
     override fun onPause() {
-        LocationService.onStatus = null
+        LocationService.listener = null
         super.onPause()
     }
 
+    private fun render(s: UiState) {
+        tvPill.text = if (s.running) "●  ĐANG CHẠY" else "●  ĐÃ DỪNG"
+        tvHeadline.text = s.headline
+        tvDetail.text = s.detail
+        tvSource.text = s.source
+        tvAccuracy.text = s.accuracy
+        tvWarning.visibility = if (s.warning == null) View.GONE else View.VISIBLE
+        tvWarning.text = s.warning
+
+        val bg: Int; val fg: Int
+        if (s.running) {
+            btnToggle.text = "Dừng"
+            btnToggle.setIconResource(R.drawable.ic_stop)
+            bg = MaterialColors.getColor(btnToggle, com.google.android.material.R.attr.colorError)
+            fg = MaterialColors.getColor(btnToggle, com.google.android.material.R.attr.colorOnError)
+        } else {
+            btnToggle.text = "Bắt đầu"
+            btnToggle.setIconResource(R.drawable.ic_play)
+            bg = MaterialColors.getColor(btnToggle, com.google.android.material.R.attr.colorPrimary)
+            fg = MaterialColors.getColor(btnToggle, com.google.android.material.R.attr.colorOnPrimary)
+        }
+        btnToggle.backgroundTintList = ColorStateList.valueOf(bg)
+        btnToggle.setTextColor(fg)
+        btnToggle.iconTint = ColorStateList.valueOf(fg)
+        btnReadNow.isEnabled = s.running
+    }
+
     private fun startReading() {
-        val need = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        val need = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
-        val missing = need.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        val missing = need.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 100) else launchService()
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+        val ok = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        if (ok) {
             launchService()
         } else {
-            status.text = "Cần cấp quyền vị trí để hoạt động"
+            LocationService.update { it.copy(warning = "Cần cấp quyền Vị trí (nên chọn \"Chính xác\") để ứng dụng hoạt động") }
         }
     }
 
     private fun launchService() {
         ContextCompat.startForegroundService(this, Intent(this, LocationService::class.java))
+        askIgnoreBatteryOptimization()
+    }
+
+    /** Hỏi một lần để máy (Oppo/Xiaomi...) không tự tắt app khi chạy nền. */
+    private fun askIgnoreBatteryOptimization() {
+        val pm = getSystemService(PowerManager::class.java)
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        if (!pm.isIgnoringBatteryOptimizations(packageName) && !prefs.getBoolean("asked_battery", false)) {
+            prefs.edit().putBoolean("asked_battery", true).apply()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {}
+        }
     }
 
     private fun installVoice() {
         try {
             startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
         } catch (e: Exception) {
-            startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+            try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) } catch (_: Exception) {}
         }
     }
 }
