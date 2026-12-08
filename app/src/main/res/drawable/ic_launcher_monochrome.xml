@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Biểu tượng một màu cho Android 13+ (themed icon) -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,72C54,72 41,57 41,46A13,13 0 0 1 67,46C67,57 54,72 54,72ZM54,46m-5.5,0a5.5,5.5 0 1,0 11,0a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:pathData="M71.32,36A20,20 0 0 1 71.32,56" />
+    <path
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:pathData="M77.38,32.5A27,27 0 0 1 77.38,59.5" />
+    <path
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:pathData="M36.68,56A20,20 0 0 1 36.68,36" />
+    <path
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:pathData="M30.62,59.5A27,27 0 0 1 30.62,32.5" />
+</vector>
