@@ -48,6 +48,8 @@ class LocationService : Service() {
         const val TICK_INTERVAL_MS = 30_000L       // 30 giây gửi định vị 1 lần
         const val REQUEST_INTERVAL_MS = 15_000L    // các nguồn vị trí cập nhật nền thường xuyên hơn để luôn có vị trí mới
         const val SPEAK_INTERVAL_MS = 55_000L      // ~1 phút đọc 1 lần (trừ sai số)
+        const val CACHE_RADIUS_M = 50f             // đứng yên/di chuyển ít: dùng lại kết quả cũ, khỏi gọi OSM
+        const val CACHE_TTL_MS = 10 * 60_000L
         const val MAX_AGE_MS = 120_000L            // vị trí cũ hơn 2 phút thì bỏ
         const val MAX_ACCURACY_M = 1000f           // sai số lớn hơn thì không đọc
         const val ROAD_RADIUS_M = 300
@@ -78,6 +80,9 @@ class LocationService : Service() {
     @Volatile private var gotLiveFix = false
     @Volatile private var forceSpeak = false
     @Volatile private var lastSpoken = 0L
+    private var cache: Cached? = null
+
+    private class Cached(val lat: Double, val lon: Double, val time: Long, val text: String, val warn: String?)
 
     private val locListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -232,7 +237,17 @@ class LocationService : Service() {
             }
             forceSpeak = false
 
-            val (text, warn) = buildMessage(loc.latitude, loc.longitude, acc)
+            val c = cache
+            val now = System.currentTimeMillis()
+            val dist = FloatArray(1)
+            if (c != null) Location.distanceBetween(loc.latitude, loc.longitude, c.lat, c.lon, dist)
+            val (text, warn) = if (c != null && dist[0] < CACHE_RADIUS_M && now - c.time < CACHE_TTL_MS) {
+                Pair(c.text, c.warn)
+            } else {
+                buildMessage(loc.latitude, loc.longitude, acc).also { r ->
+                    r.first?.let { cache = Cached(loc.latitude, loc.longitude, now, it, r.second) }
+                }
+            }
             if (text == null) {
                 update { it.copy(headline = "Chưa xác định được tên đường", detail = "Không có dữ liệu OSM quanh vị trí này", warning = warn) }
                 return
@@ -261,14 +276,14 @@ class LocationService : Service() {
             }
         } catch (e: Exception) {
             overpassOk = false
-            warn = "Overpass lỗi (${e.message}), đang dùng nguồn dự phòng"
+            warn = "Máy chủ Overpass đang quá tải, đang dùng nguồn dự phòng (${e.message?.take(60)})"
         }
 
         if (overpassOk) {
             try {
                 OsmClient.nearestLandmark(lat, lon, LANDMARK_RADIUS_M)?.let { return Pair("Gần ${it.name}", null) }
             } catch (e: Exception) {
-                warn = "Overpass lỗi (${e.message}), đang dùng nguồn dự phòng"
+                warn = "Máy chủ Overpass đang quá tải, đang dùng nguồn dự phòng (${e.message?.take(60)})"
             }
         }
 

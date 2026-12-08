@@ -51,7 +51,15 @@ object OsmClient {
         var last: Exception? = null
         for (ep in OVERPASS) {
             try {
-                return JSONObject(request(ep, query))
+                val host = URL(ep).host
+                val text = request(ep, query).trim()
+                // Khi quá tải, Overpass có thể trả về HTML/XML (vẫn HTTP 200) thay vì JSON
+                if (!text.startsWith("{")) throw IOException("$host quá tải (trả về dữ liệu không phải JSON)")
+                val json = JSONObject(text)
+                val remark = json.optString("remark")
+                val empty = (json.optJSONArray("elements")?.length() ?: 0) == 0
+                if (remark.isNotEmpty() && empty) throw IOException("$host: ${remark.take(80)}")
+                return json
             } catch (e: Exception) {
                 last = e
             }
@@ -144,7 +152,9 @@ object OsmClient {
     fun reverse(lat: Double, lon: Double): Reverse {
         val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17" +
             "&addressdetails=1&accept-language=vi&lat=$lat&lon=$lon"
-        val addr = JSONObject(request(url)).optJSONObject("address") ?: return Reverse(null, null)
+        val text = request(url).trim()
+        if (!text.startsWith("{")) throw IOException("Nominatim trả về dữ liệu lỗi")
+        val addr = JSONObject(text).optJSONObject("address") ?: return Reverse(null, null)
         val road = addr.optString("road").takeIf { it.isNotEmpty() }
         var ward: String? = null
         for (key in listOf("suburb", "quarter", "village", "town", "city_district", "neighbourhood")) {
