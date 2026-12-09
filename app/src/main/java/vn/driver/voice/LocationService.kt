@@ -58,7 +58,6 @@ class LocationService : Service() {
         const val MAX_AGE_MS = 120_000L            // vị trí cũ hơn 2 phút thì bỏ
         const val MAX_ACCURACY_M = 1000f           // sai số lớn hơn thì không đọc
         const val ROAD_RADIUS_M = 300
-        const val LANDMARK_RADIUS_M = 500
         const val ACTION_READ_NOW = "vn.driver.voice.READ_NOW"
         const val ACTION_STOP = "vn.driver.voice.STOP"
         private const val CHANNEL = "driver_voice"
@@ -281,7 +280,8 @@ class LocationService : Service() {
      * Thứ tự ưu tiên:
      * 1) đường/ngõ/ngách đang đi hoặc gần nhất (<= 300 m)
      * 2) tên vị trí hiện tại (tòa nhà, công viên, khu đô thị... đang chứa vị trí)
-     * 3) gần cơ quan, trường học, bệnh viện, tòa nhà văn phòng... (<= 500 m)
+     * 3) gần cơ quan, trường học, bệnh viện, tòa nhà văn phòng (<= 500 m)
+     *    hoặc siêu thị, trung tâm thương mại, chợ, cây xăng, bảo tàng, danh lam... (<= 300 m)
      * 4) phường/xã hiện tại
      * 5) tỉnh/thành phố hiện tại
      * Trả về (câu đọc, cảnh báo nếu phải dùng nguồn dự phòng).
@@ -318,7 +318,7 @@ class LocationService : Service() {
         // 3) Cơ quan, trường học, bệnh viện, tòa nhà văn phòng...
         if (osmOk) {
             try {
-                OsmClient.nearestLandmark(lat, lon, LANDMARK_RADIUS_M)?.let { return Pair("Gần ${it.name}", null) }
+                OsmClient.nearestLandmark(lat, lon)?.let { return Pair("Gần ${it.name}", null) }
             } catch (e: Exception) { fail(e) }
         }
 

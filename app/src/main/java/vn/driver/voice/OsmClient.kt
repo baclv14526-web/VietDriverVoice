@@ -270,7 +270,7 @@ object OsmClient {
 
     // ---------- Ô dữ liệu đường ----------
     private class Road(val name: String, val pts: DoubleArray)   // lat0,lon0,lat1,lon1,...
-    private class Poi(val name: String, val lat: Double, val lon: Double)
+    private class Poi(val name: String, val lat: Double, val lon: Double, val radius: Int)
 
     private fun tileIdx(v: Double, size: Double) = floor(v / size).toInt()
 
@@ -306,22 +306,43 @@ object OsmClient {
         return roads
     }
 
+    private val GROUP_500_AMENITY = setOf(
+        "hospital", "clinic", "school", "university", "college", "kindergarten",
+        "townhall", "police", "fire_station", "courthouse", "post_office", "bank", "library"
+    )
+    private val GROUP_500_BUILDING = setOf("hospital", "school", "university", "public", "government", "civic", "office")
+
+    /** Cơ quan, trường học, bệnh viện, văn phòng: đọc trong 500 m. Siêu thị, TTTM, chợ, cây xăng, bảo tàng, danh lam...: 300 m. */
+    private fun poiRadius(tags: JSONObject): Int {
+        val big = tags.optString("amenity") in GROUP_500_AMENITY ||
+            tags.optString("office") == "government" ||
+            tags.optString("building") in GROUP_500_BUILDING
+        return if (big) 500 else 300
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun poiTile(lat: Double, lon: Double): List<Poi> {
         val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
-        val key = "l_${ty}_$tx"
+        val key = "l2_${ty}_$tx"
         (mem[key] as? List<Poi>)?.let { return it }
         val json = readJson(key, ROAD_TTL) ?: run {
             val s = ty * TILE - POI_MARGIN; val w = tx * TILE - POI_MARGIN
             val n = (ty + 1) * TILE + POI_MARGIN; val e = (tx + 1) * TILE + POI_MARGIN
             val b = "($s,$w,$n,$e)"
             val q = "[out:json][timeout:25];(" +
-                "nwr[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|marketplace|library|theatre|cinema|bus_station|fuel\"]$b;" +
-                "nwr[\"name\"][\"tourism\"~\"attraction|museum|hotel|gallery|viewpoint\"]$b;" +
+                // cơ quan, trường học, bệnh viện... + chợ, cây xăng, nơi thờ tự, bến xe, rạp...
+                "nwr[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|library|marketplace|fuel|theatre|cinema|bus_station|place_of_worship\"]$b;" +
+                // siêu thị, trung tâm thương mại
+                "nwr[\"name\"][\"shop\"~\"supermarket|mall|department_store\"]$b;" +
+                // bảo tàng, điểm tham quan, khách sạn...
+                "nwr[\"name\"][\"tourism\"~\"attraction|museum|hotel|gallery|viewpoint|zoo|theme_park\"]$b;" +
                 "nwr[\"name\"][\"historic\"]$b;" +
                 "nwr[\"name\"][\"office\"=\"government\"]$b;" +
-                "nwr[\"name\"][\"leisure\"~\"park|stadium\"]$b;" +
+                "nwr[\"name\"][\"leisure\"~\"park|stadium|garden|sports_centre\"]$b;" +
                 "nwr[\"name\"][\"building\"~\"hospital|school|university|public|government|civic|commercial|retail|hotel|office\"]$b;" +
+                // ga tàu, tháp, đèn hải đăng
+                "nwr[\"name\"][\"railway\"=\"station\"]$b;" +
+                "nwr[\"name\"][\"man_made\"~\"tower|lighthouse\"]$b;" +
                 ");out tags center;"
             overpass(q).also { writeDisk(key, it.toString()) }
         }
@@ -329,13 +350,15 @@ object OsmClient {
         val els = json.optJSONArray("elements")
         if (els != null) for (i in 0 until els.length()) {
             val el = els.getJSONObject(i)
-            val name = el.optJSONObject("tags")?.optString("name").orEmpty()
+            val tags = el.optJSONObject("tags") ?: continue
+            val name = tags.optString("name")
             if (name.isEmpty()) continue
+            val r = poiRadius(tags)
             if (el.has("lat")) {
-                pois.add(Poi(name, el.getDouble("lat"), el.getDouble("lon")))
+                pois.add(Poi(name, el.getDouble("lat"), el.getDouble("lon"), r))
             } else {
                 val c = el.optJSONObject("center") ?: continue
-                pois.add(Poi(name, c.getDouble("lat"), c.getDouble("lon")))
+                pois.add(Poi(name, c.getDouble("lat"), c.getDouble("lon"), r))
             }
         }
         mem[key] = pois
@@ -439,14 +462,14 @@ object OsmClient {
         return best?.let { Place(it.name, 0.0) }
     }
 
-    /** Địa danh nổi tiếng gần nhất (<= 500 m). */
+    /** Địa danh gần nhất: nhóm cơ quan/trường/bệnh viện/văn phòng trong 500 m, các nhóm còn lại trong 300 m. */
     @Synchronized
-    fun nearestLandmark(lat: Double, lon: Double, radius: Int = 500): Place? {
+    fun nearestLandmark(lat: Double, lon: Double): Place? {
         var best: Place? = null
         for (p in poiTile(lat, lon)) {
             val d = distToSegment(lat, lon, p.lat, p.lon, p.lat, p.lon)
             val cur = best
-            if (d <= radius && (cur == null || d < cur.distanceM)) best = Place(p.name, d)
+            if (d <= p.radius && (cur == null || d < cur.distanceM)) best = Place(p.name, d)
         }
         return best
     }
