@@ -18,6 +18,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.color.MaterialColors
 
 class MainActivity : AppCompatActivity() {
@@ -64,6 +65,26 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, LocationService::class.java).setAction(LocationService.ACTION_READ_NOW))
         }
         findViewById<View>(R.id.btnVoice).setOnClickListener { installVoice() }
+
+        // Chọn mức âm lượng giọng đọc (lưu lại, service đọc khi phát)
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val volGroup = findViewById<MaterialButtonToggleGroup>(R.id.volGroup)
+        volGroup.check(
+            when (prefs.getInt("gain_pct", 200)) {
+                100 -> R.id.btnVol100
+                300 -> R.id.btnVol300
+                else -> R.id.btnVol200
+            }
+        )
+        volGroup.addOnButtonCheckedListener { _, id, checked ->
+            if (!checked) return@addOnButtonCheckedListener
+            val pct = when (id) { R.id.btnVol100 -> 100; R.id.btnVol300 -> 300; else -> 200 }
+            prefs.edit().putInt("gain_pct", pct).apply()
+            // Đang chạy thì đọc thử ngay để nghe mức mới
+            if (LocationService.state.running) {
+                startService(Intent(this, LocationService::class.java).setAction(LocationService.ACTION_READ_NOW))
+            }
+        }
 
         render(LocationService.state)
     }

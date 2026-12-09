@@ -13,6 +13,13 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.os.Handler
+import android.speech.tts.UtteranceProgressListener
+import java.io.File
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -109,6 +116,26 @@ class LocationService : Service() {
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId == boostId) {
+                            playBoosted(File(cacheDir, "tts_boost.wav"))
+                        } else if (utteranceId?.startsWith("road-") == true) {
+                            abandonFocus()
+                        }
+                    }
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId == boostId) {
+                            boostId = null
+                            speakNormal(pendingText)
+                        } else {
+                            abandonFocus()
+                        }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?, errorCode: Int) = onError(utteranceId)
+                })
                 if (!ttsReady) update { it.copy(warning = "Chưa có giọng đọc tiếng Việt. Bấm \"Giọng đọc\" để cài.") }
             } else {
                 update { it.copy(warning = "Không khởi tạo được Text-to-Speech") }
@@ -319,15 +346,136 @@ class LocationService : Service() {
         return if (prefixes.any { l.startsWith(it) }) n else "đường $n"
     }
 
+    // ---------- Âm lượng & phát giọng đọc ----------
+    private val navAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var focusReq: AudioFocusRequest? = null
+    private var track: AudioTrack? = null
+    private var savedVolume = -1
+    @Volatile private var boostId: String? = null
+    @Volatile private var boostGain = 1f
+    @Volatile private var pendingText = ""
+
+    private fun gainPercent() = getSharedPreferences("app", MODE_PRIVATE).getInt("gain_pct", 200)
+
+    /** Xin quyền phát âm thanh: nhạc/bản đồ đang phát sẽ tự nhỏ lại khi app đọc. */
+    private fun requestFocus() {
+        abandonFocus()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(navAttrs)
+            .build()
+        focusReq = req
+        audioManager.requestAudioFocus(req)
+    }
+
+    private fun abandonFocus() {
+        focusReq?.let { audioManager.abandonAudioFocusRequest(it) }
+        focusReq = null
+    }
+
+    private fun maximizeVolume() {
+        try {
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (cur < max) {
+                if (savedVolume < 0) savedVolume = cur
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun restoreVolume() {
+        try {
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            // Chỉ trả về mức cũ nếu người dùng chưa tự chỉnh lại
+            if (savedVolume >= 0 && audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == max) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, savedVolume, 0)
+            }
+        } catch (_: Exception) {}
+        savedVolume = -1
+    }
+
+    private fun stopPlayback() {
+        boostId = null
+        track?.let { t ->
+            try { t.stop() } catch (_: Exception) {}
+            t.release()
+        }
+        track = null
+        tts.stop()
+    }
+
+    private fun speakNormal(text: String) {
+        val p = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, "road-${System.currentTimeMillis()}")
+    }
+
     private fun speak(text: String) {
         if (!ttsReady) return
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "road-${System.currentTimeMillis()}")
+        val pct = gainPercent()
+        pendingText = text
+        stopPlayback()
+        requestFocus()
+        if (pct <= 100) { speakNormal(text); return }
+
+        // > 100%: tổng hợp ra file WAV, khuếch đại bằng phần mềm rồi tự phát
+        maximizeVolume()
+        val id = "boost-${System.currentTimeMillis()}"
+        boostId = id
+        boostGain = pct / 100f
+        val f = File(cacheDir, "tts_boost.wav").also { it.delete() }
+        if (tts.synthesizeToFile(text, Bundle(), f, id) != TextToSpeech.SUCCESS) {
+            boostId = null
+            speakNormal(text)
+        }
+    }
+
+    private fun playBoosted(f: File) {
+        try {
+            val pcm = WavBoost.load(f.readBytes()) ?: throw IllegalStateException("WAV không hợp lệ")
+            WavBoost.amplify(pcm.samples, boostGain)
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(navAttrs)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(pcm.rate)
+                        .setChannelMask(if (pcm.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(pcm.samples.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            t.write(pcm.samples, 0, pcm.samples.size)
+            track = t
+            t.play()
+            val ms = pcm.samples.size / pcm.channels * 1000L / pcm.rate
+            mainHandler.postDelayed({
+                if (track === t) {
+                    try { t.stop() } catch (_: Exception) {}
+                    t.release()
+                    track = null
+                    abandonFocus()
+                }
+            }, ms + 400)
+        } catch (e: Exception) {
+            boostId = null
+            speakNormal(pendingText)    // lỗi khuếch đại thì đọc bình thường
+        }
     }
 
     override fun onDestroy() {
         started = false
         try { lm.removeUpdates(locListener) } catch (_: Exception) {}
-        tts.stop(); tts.shutdown()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopPlayback()
+        abandonFocus()
+        restoreVolume()
+        tts.shutdown()
         scope.cancel()
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         update { UiState(running = false, headline = "Đã dừng", detail = "Bấm Bắt đầu để tiếp tục") }
