@@ -11,6 +11,9 @@ import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.content.res.ColorStateList
 import android.view.View
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -27,10 +30,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAccuracy: TextView
     private lateinit var btnToggle: MaterialButton
     private lateinit var btnReadNow: MaterialButton
+    private lateinit var tvUsageTitle: TextView
+    private lateinit var tvReqCount: TextView
+    private lateinit var tvBytes: TextView
+    private lateinit var tvUsageDetail: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        OsmClient.initUsage(this)
 
         tvPill = findViewById(R.id.tvPill)
         tvHeadline = findViewById(R.id.tvHeadline)
@@ -40,6 +48,10 @@ class MainActivity : AppCompatActivity() {
         tvAccuracy = findViewById(R.id.tvAccuracy)
         btnToggle = findViewById(R.id.btnToggle)
         btnReadNow = findViewById(R.id.btnReadNow)
+        tvUsageTitle = findViewById(R.id.tvUsageTitle)
+        tvReqCount = findViewById(R.id.tvReqCount)
+        tvBytes = findViewById(R.id.tvBytes)
+        tvUsageDetail = findViewById(R.id.tvUsageDetail)
 
         btnToggle.setOnClickListener {
             if (LocationService.state.running) {
@@ -92,6 +104,28 @@ class MainActivity : AppCompatActivity() {
         btnToggle.setTextColor(fg)
         btnToggle.iconTint = ColorStateList.valueOf(fg)
         btnReadNow.isEnabled = s.running
+        renderUsage()
+    }
+
+    private fun formatBytes(b: Long): String = when {
+        b < 1024 -> "$b B"
+        b < 1024 * 1024 -> String.format(Locale("vi", "VN"), "%.0f KB", b / 1024.0)
+        else -> String.format(Locale("vi", "VN"), "%.2f MB", b / 1048576.0)
+    }
+
+    private fun renderUsage() {
+        val u = OsmClient.usage()
+        val day = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date())
+        tvUsageTitle.text = "Dữ liệu OSM hôm nay ($day)"
+        tvReqCount.text = u.totalReq.toString()
+        tvBytes.text = formatBytes(u.totalBytes)
+        val at = if (u.updatedAt == 0L) "chưa có request nào"
+                 else "cập nhật lúc " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(u.updatedAt))
+        tvUsageDetail.text =
+            "Overpass: ${u.overpassReq} request · ${formatBytes(u.overpassBytes)}\n" +
+            "Nominatim: ${u.nominatimReq} request · ${formatBytes(u.nominatimBytes)}\n" +
+            "Request lỗi: ${u.failed} · $at\n" +
+            "Dung lượng đo sau khi giải nén. Khuyến nghị Overpass: dưới 10.000 request và 1 GB mỗi ngày."
     }
 
     private fun startReading() {

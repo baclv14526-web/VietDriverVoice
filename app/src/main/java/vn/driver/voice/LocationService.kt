@@ -98,7 +98,7 @@ class LocationService : Service() {
     override fun onCreate() {
         super.onCreate()
         lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        OsmClient.init(cacheDir)
+        OsmClient.init(this)
         tts = TextToSpeech(this) { st ->
             if (st == TextToSpeech.SUCCESS) {
                 val r = tts.setLanguage(Locale("vi", "VN"))
@@ -245,6 +245,7 @@ class LocationService : Service() {
         } catch (e: Exception) {
             update { it.copy(warning = "Lỗi OSM: ${e.message ?: e.javaClass.simpleName}. Sẽ thử lại sau.") }
         } finally {
+            update { it.copy() }     // báo UI làm mới (kể cả số liệu dùng OSM trong ngày)
             mutex.unlock()
         }
     }

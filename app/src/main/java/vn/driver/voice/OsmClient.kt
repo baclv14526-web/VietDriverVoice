@@ -1,11 +1,16 @@
 package vn.driver.voice
 
+import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlin.math.cos
@@ -17,6 +22,18 @@ import kotlin.math.min
 data class Place(val name: String, val distanceM: Double)
 data class Admin(val ward: String?, val province: String?)
 data class Reverse(val road: String?, val ward: String?, val province: String?)
+
+/** Thống kê dùng OSM trong ngày (theo giờ máy). Dung lượng là số byte nhận về sau khi giải nén. */
+data class Usage(
+    val date: String,
+    val overpassReq: Int, val overpassBytes: Long,
+    val nominatimReq: Int, val nominatimBytes: Long,
+    val failed: Int,
+    val updatedAt: Long          // 0 = hôm nay chưa gọi request nào
+) {
+    val totalReq get() = overpassReq + nominatimReq
+    val totalBytes get() = overpassBytes + nominatimBytes
+}
 
 class HttpException(val code: Int, val retryAfterMs: Long?, message: String) : IOException(message)
 
@@ -48,7 +65,7 @@ object OsmClient {
     private const val OVERPASS_GAP_MS = 2000L
     private const val NOMINATIM_GAP_MS = 1100L
 
-    private var cacheDir: File? = null
+    @Volatile private var cacheDir: File? = null
     private val mem = object : LinkedHashMap<String, Any>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any>?): Boolean = size > 10
     }
@@ -56,16 +73,68 @@ object OsmClient {
     private val fails = HashMap<String, Int>()
     private val lastReq = HashMap<String, Long>()
 
-    @Synchronized
-    fun init(dir: File) {
-        val d = File(dir, "osm").apply { mkdirs() }
-        cacheDir = d
-        // Dọn cache cũ quá 90 ngày, giữ tối đa 200 file
-        val files = d.listFiles()?.sortedBy { it.lastModified() } ?: return
-        val now = System.currentTimeMillis()
-        files.forEach { if (now - it.lastModified() > WARD_TTL) it.delete() }
-        d.listFiles()?.sortedBy { it.lastModified() }?.let { l ->
-            if (l.size > 200) l.take(l.size - 200).forEach { it.delete() }
+    // ---------- Thống kê trong ngày ----------
+    // Khóa riêng cho thống kê/khởi tạo để màn hình không bị đơ khi một request mạng đang chạy
+    private val usageLock = Any()
+    private val initLock = Any()
+    private var prefs: SharedPreferences? = null
+    private var uDate = ""
+    private var ovReq = 0
+    private var ovBytes = 0L
+    private var nmReq = 0
+    private var nmBytes = 0L
+    private var uFail = 0
+    private var uAt = 0L
+
+    private fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    private fun saveUsage() {
+        prefs?.edit()
+            ?.putString("date", uDate)?.putInt("ovReq", ovReq)?.putLong("ovBytes", ovBytes)
+            ?.putInt("nmReq", nmReq)?.putLong("nmBytes", nmBytes)
+            ?.putInt("fail", uFail)?.putLong("at", uAt)?.apply()
+    }
+
+    /** Sang ngày mới thì đặt lại bộ đếm. */
+    private fun ensureToday() {
+        val t = today()
+        if (uDate != t) {
+            uDate = t; ovReq = 0; ovBytes = 0; nmReq = 0; nmBytes = 0; uFail = 0; uAt = 0
+            saveUsage()
+        }
+    }
+
+    fun usage(): Usage = synchronized(usageLock) {
+        ensureToday()
+        Usage(uDate, ovReq, ovBytes, nmReq, nmBytes, uFail, uAt)
+    }
+
+    /** Chỉ nạp bộ đếm dùng trong ngày (Activity gọi để hiển thị khi service chưa chạy). */
+    fun initUsage(context: Context) {
+        synchronized(usageLock) {
+            if (prefs != null) return
+            val sp = context.applicationContext.getSharedPreferences("osm_usage", Context.MODE_PRIVATE)
+            prefs = sp
+            uDate = sp.getString("date", "") ?: ""
+            ovReq = sp.getInt("ovReq", 0); ovBytes = sp.getLong("ovBytes", 0)
+            nmReq = sp.getInt("nmReq", 0); nmBytes = sp.getLong("nmBytes", 0)
+            uFail = sp.getInt("fail", 0); uAt = sp.getLong("at", 0)
+            ensureToday()
+        }
+    }
+
+    fun init(context: Context) {
+        initUsage(context)
+        synchronized(initLock) {
+            if (cacheDir != null) return
+            val d = File(context.applicationContext.cacheDir, "osm").apply { mkdirs() }
+            // Dọn cache cũ quá 90 ngày, giữ tối đa 200 file
+            val now = System.currentTimeMillis()
+            d.listFiles()?.forEach { if (now - it.lastModified() > WARD_TTL) it.delete() }
+            d.listFiles()?.sortedBy { it.lastModified() }?.let { l ->
+                if (l.size > 200) l.take(l.size - 200).forEach { it.delete() }
+            }
+            cacheDir = d
         }
     }
 
@@ -112,6 +181,12 @@ object OsmClient {
     private fun request(url: String, body: String? = null, readTimeout: Int = 12000): String {
         val host = URL(url).host
         throttle(host, if (host == NOMINATIM) NOMINATIM_GAP_MS else OVERPASS_GAP_MS)
+        synchronized(usageLock) {
+            ensureToday()
+            if (host == NOMINATIM) nmReq++ else ovReq++
+            uAt = now()
+            saveUsage()
+        }
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.connectTimeout = 6000
@@ -133,7 +208,15 @@ object OsmClient {
                 val ra = c.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.times(1000)
                 throw HttpException(code, ra, "HTTP $code ($host)")
             }
-            return c.inputStream.bufferedReader().use { it.readText() }
+            val bytes = c.inputStream.use { it.readBytes() }
+            synchronized(usageLock) {
+                if (host == NOMINATIM) nmBytes += bytes.size else ovBytes += bytes.size
+                saveUsage()
+            }
+            return String(bytes, Charsets.UTF_8)
+        } catch (e: Exception) {
+            synchronized(usageLock) { uFail++; saveUsage() }
+            throw e
         } finally {
             c.disconnect()
         }
