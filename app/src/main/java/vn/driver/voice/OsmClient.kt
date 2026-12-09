@@ -15,7 +15,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class Place(val name: String, val distanceM: Double)
-data class Reverse(val road: String?, val ward: String?)
+data class Admin(val ward: String?, val province: String?)
+data class Reverse(val road: String?, val ward: String?, val province: String?)
 
 class HttpException(val code: Int, val retryAfterMs: Long?, message: String) : IOException(message)
 
@@ -237,7 +238,7 @@ object OsmClient {
                 "nwr[\"name\"][\"historic\"]$b;" +
                 "nwr[\"name\"][\"office\"=\"government\"]$b;" +
                 "nwr[\"name\"][\"leisure\"~\"park|stadium\"]$b;" +
-                "nwr[\"name\"][\"building\"~\"hospital|school|university|public|government|civic|commercial|retail|hotel\"]$b;" +
+                "nwr[\"name\"][\"building\"~\"hospital|school|university|public|government|civic|commercial|retail|hotel|office\"]$b;" +
                 ");out tags center;"
             overpass(q).also { writeDisk(key, it.toString()) }
         }
@@ -256,6 +257,70 @@ object OsmClient {
         }
         mem[key] = pois
         return pois
+    }
+
+    // ---------- Ô dữ liệu vùng có tên (tòa nhà, công viên, khu đô thị...) ----------
+    private class Area(val name: String, val pts: DoubleArray, val size: Double)
+
+    @Suppress("UNCHECKED_CAST")
+    private fun areaTile(lat: Double, lon: Double): List<Area> {
+        val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
+        val key = "ar_${ty}_$tx"
+        (mem[key] as? List<Area>)?.let { return it }
+        val json = readJson(key, ROAD_TTL) ?: run {
+            val m = 0.001
+            val s = ty * TILE - m; val w = tx * TILE - m
+            val n = (ty + 1) * TILE + m; val e = (tx + 1) * TILE + m
+            val b = "($s,$w,$n,$e)"
+            val q = "[out:json][timeout:25];(" +
+                "way[\"name\"][\"building\"]$b;" +
+                "way[\"name\"][\"amenity\"]$b;" +
+                "way[\"name\"][\"leisure\"]$b;" +
+                "way[\"name\"][\"tourism\"]$b;" +
+                "way[\"name\"][\"historic\"]$b;" +
+                "way[\"name\"][\"landuse\"~\"residential|commercial|retail|industrial|education|institutional|religious|military\"]$b;" +
+                "way[\"name\"][\"place\"~\"neighbourhood|quarter|square|suburb|locality\"]$b;" +
+                ");out tags geom;"
+            overpass(q).also { writeDisk(key, it.toString()) }
+        }
+        val areas = ArrayList<Area>()
+        val els = json.optJSONArray("elements")
+        if (els != null) for (i in 0 until els.length()) {
+            val el = els.getJSONObject(i)
+            val name = el.optJSONObject("tags")?.optString("name").orEmpty()
+            val g = el.optJSONArray("geometry") ?: continue
+            if (name.isEmpty()) continue
+            val pts = ArrayList<Double>()
+            for (j in 0 until g.length()) {
+                val p = g.optJSONObject(j) ?: continue
+                pts.add(p.getDouble("lat")); pts.add(p.getDouble("lon"))
+            }
+            val n = pts.size
+            // chỉ lấy đường khép kín (vùng): điểm đầu trùng điểm cuối, tối thiểu 4 điểm
+            if (n < 8 || pts[0] != pts[n - 2] || pts[1] != pts[n - 1]) continue
+            var sum = 0.0
+            var k = 0
+            while (k + 3 < n) {
+                sum += pts[k + 1] * pts[k + 2] - pts[k + 3] * pts[k]
+                k += 2
+            }
+            areas.add(Area(name, pts.toDoubleArray(), Math.abs(sum) / 2))
+        }
+        mem[key] = areas
+        return areas
+    }
+
+    private fun inside(lat: Double, lon: Double, p: DoubleArray): Boolean {
+        var c = false
+        var i = 0
+        var j = p.size - 2
+        while (i < p.size) {
+            val yi = p[i]; val xi = p[i + 1]; val yj = p[j]; val xj = p[j + 1]
+            if ((yi > lat) != (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) c = !c
+            j = i
+            i += 2
+        }
+        return c
     }
 
     // ---------- API công khai ----------
@@ -280,6 +345,17 @@ object OsmClient {
         return best
     }
 
+    /** Vùng có tên (tòa nhà, công viên, khu đô thị...) đang chứa vị trí; nhiều vùng lồng nhau thì lấy vùng nhỏ nhất. */
+    @Synchronized
+    fun currentPlace(lat: Double, lon: Double): Place? {
+        var best: Area? = null
+        for (a in areaTile(lat, lon)) {
+            val cur = best
+            if ((cur == null || a.size < cur.size) && inside(lat, lon, a.pts)) best = a
+        }
+        return best?.let { Place(it.name, 0.0) }
+    }
+
     /** Địa danh nổi tiếng gần nhất (<= 500 m). */
     @Synchronized
     fun nearestLandmark(lat: Double, lon: Double, radius: Int = 500): Place? {
@@ -292,22 +368,28 @@ object OsmClient {
         return best
     }
 
-    private fun wardKey(lat: Double, lon: Double) = "w_${tileIdx(lat, WARD_TILE)}_${tileIdx(lon, WARD_TILE)}"
+    private fun admKey(lat: Double, lon: Double) = "adm_${tileIdx(lat, WARD_TILE)}_${tileIdx(lon, WARD_TILE)}"
 
-    private fun putWard(lat: Double, lon: Double, ward: String?) {
-        val key = wardKey(lat, lon)
-        val v = ward ?: "-"
-        mem[key] = v
-        writeDisk(key, v)
+    private fun putAdmin(lat: Double, lon: Double, ward: String?, province: String?) {
+        val key = admKey(lat, lon)
+        mem[key] = Admin(ward, province)
+        writeDisk(key, "${ward ?: "-"}\n${province ?: "-"}")
     }
 
-    /** Tên phường: cache theo ô ~440 m trong 90 ngày, hầu như không gọi Nominatim. */
+    /** Phường/xã + tỉnh/thành phố: cache theo ô ~440 m trong 90 ngày, hầu như không gọi Nominatim. */
     @Synchronized
-    fun ward(lat: Double, lon: Double): String? {
-        val key = wardKey(lat, lon)
-        (mem[key] as? String)?.let { return it.takeIf { v -> v != "-" } }
-        readDisk(key, WARD_TTL)?.let { mem[key] = it; return it.takeIf { v -> v != "-" } }
-        return reverse(lat, lon).ward
+    fun admin(lat: Double, lon: Double): Admin {
+        val key = admKey(lat, lon)
+        (mem[key] as? Admin)?.let { return it }
+        readDisk(key, WARD_TTL)?.let { txt ->
+            val parts = txt.split("\n")
+            if (parts.size >= 2) {
+                val adm = Admin(parts[0].takeIf { it != "-" }, parts[1].takeIf { it != "-" })
+                mem[key] = adm
+                return adm
+            }
+        }
+        return reverse(lat, lon).let { Admin(it.ward, it.province) }
     }
 
     /** Nominatim: chỉ dùng làm nguồn dự phòng khi Overpass lỗi, hoặc để lấy tên phường lần đầu. */
@@ -321,15 +403,20 @@ object OsmClient {
             val text = request(url).trim()
             if (!text.startsWith("{")) throw IOException("Nominatim trả về dữ liệu lỗi")
             markOk(NOMINATIM)
-            val addr = JSONObject(text).optJSONObject("address") ?: return Reverse(null, null)
+            val addr = JSONObject(text).optJSONObject("address") ?: return Reverse(null, null, null)
             val road = addr.optString("road").takeIf { it.isNotEmpty() }
             var ward: String? = null
             for (k in listOf("suburb", "quarter", "village", "town", "city_district", "neighbourhood")) {
                 val v = addr.optString(k)
                 if (v.isNotEmpty()) { ward = v; break }
             }
-            putWard(lat, lon, ward)
-            return Reverse(road, ward)
+            var province: String? = null
+            for (k in listOf("state", "province", "city", "region")) {
+                val v = addr.optString(k)
+                if (v.isNotEmpty()) { province = v; break }
+            }
+            putAdmin(lat, lon, ward, province)
+            return Reverse(road, ward, province)
         } catch (e: Exception) {
             markFail(NOMINATIM, (e as? HttpException)?.retryAfterMs)
             throw e

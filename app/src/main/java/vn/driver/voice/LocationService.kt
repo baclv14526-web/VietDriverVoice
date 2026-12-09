@@ -249,38 +249,62 @@ class LocationService : Service() {
         }
     }
 
-    /** Trả về (câu đọc, cảnh báo nếu phải dùng nguồn dự phòng). */
+    /**
+     * Thứ tự ưu tiên:
+     * 1) đường/ngõ/ngách đang đi hoặc gần nhất (<= 300 m)
+     * 2) tên vị trí hiện tại (tòa nhà, công viên, khu đô thị... đang chứa vị trí)
+     * 3) gần cơ quan, trường học, bệnh viện, tòa nhà văn phòng... (<= 500 m)
+     * 4) phường/xã hiện tại
+     * 5) tỉnh/thành phố hiện tại
+     * Trả về (câu đọc, cảnh báo nếu phải dùng nguồn dự phòng).
+     */
     private fun buildMessage(lat: Double, lon: Double, acc: Float): Pair<String?, String?> {
         var warn: String? = null
-        var osmOk = true
+        var osmOk = true          // Overpass còn dùng được
+        var roadKnown = false     // đã biết chắc là không có đường trong 300 m
 
-        // Dữ liệu đường tải theo ô và lưu cache: hầu hết các lần gọi này không tốn request nào
+        fun fail(e: Exception) {
+            osmOk = false
+            warn = "Overpass lỗi/quá tải, dùng nguồn dự phòng (${e.message?.take(60)})"
+        }
+
+        // 1) Đường / ngõ / ngách
         try {
             OsmClient.nearestRoad(lat, lon, ROAD_RADIUS_M)?.let {
                 val name = roadName(it.name)
                 val msg = if (it.distanceM <= 40 && acc <= 60) "Đang đi trên $name" else "Gần $name"
                 return Pair(msg, null)
             }
-        } catch (e: Exception) {
-            osmOk = false
-            warn = "Overpass lỗi/quá tải, dùng nguồn dự phòng (${e.message?.take(60)})"
+            roadKnown = true
+        } catch (e: Exception) { fail(e) }
+
+        // 2) Vị trí hiện tại (vùng có tên chứa điểm GPS)
+        if (osmOk) {
+            try {
+                OsmClient.currentPlace(lat, lon)?.let {
+                    return Pair(if (acc <= 80) "Bạn đang ở ${it.name}" else "Gần ${it.name}", null)
+                }
+            } catch (e: Exception) { fail(e) }
         }
 
+        // 3) Cơ quan, trường học, bệnh viện, tòa nhà văn phòng...
         if (osmOk) {
             try {
                 OsmClient.nearestLandmark(lat, lon, LANDMARK_RADIUS_M)?.let { return Pair("Gần ${it.name}", null) }
-            } catch (e: Exception) {
-                warn = "Overpass lỗi/quá tải (${e.message?.take(60)})"
-            }
+            } catch (e: Exception) { fail(e) }
         }
 
-        if (!osmOk) {
-            val rev = OsmClient.reverse(lat, lon)   // lỗi mạng thì ném ra để hiển thị
-            rev.road?.let { return Pair("Gần ${roadName(it)}", warn) }
-            rev.ward?.let { return Pair("Bạn đang ở $it", warn) }
-            return Pair(null, warn)
+        // 4) Phường/xã và 5) tỉnh/thành phố
+        val adm: Admin
+        if (osmOk) {
+            adm = OsmClient.admin(lat, lon)     // có cache, hầu như không tốn request
+        } else {
+            val rev = OsmClient.reverse(lat, lon)   // nguồn dự phòng; lỗi mạng thì ném ra để hiển thị
+            if (!roadKnown) rev.road?.let { return Pair("Gần ${roadName(it)}", warn) }
+            adm = Admin(rev.ward, rev.province)
         }
-        OsmClient.ward(lat, lon)?.let { return Pair("Bạn đang ở $it", warn) }
+        adm.ward?.let { return Pair("Bạn đang ở $it", warn) }
+        adm.province?.let { return Pair("Bạn đang ở $it", warn) }
         return Pair(null, warn)
     }
 
