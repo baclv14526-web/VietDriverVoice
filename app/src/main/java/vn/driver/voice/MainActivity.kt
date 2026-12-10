@@ -10,7 +10,12 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.content.res.ColorStateList
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import com.google.android.material.card.MaterialCardView
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,6 +40,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvReqCount: TextView
     private lateinit var tvBytes: TextView
     private lateinit var tvUsageDetail: TextView
+    private lateinit var tvUsageSummary: TextView
+    private lateinit var usageBody: View
+    private lateinit var ivUsageChevron: ImageView
+    private lateinit var cardUsage: MaterialCardView
+    private var usageExpanded = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,6 +63,14 @@ class MainActivity : AppCompatActivity() {
         tvReqCount = findViewById(R.id.tvReqCount)
         tvBytes = findViewById(R.id.tvBytes)
         tvUsageDetail = findViewById(R.id.tvUsageDetail)
+        tvUsageSummary = findViewById(R.id.tvUsageSummary)
+        usageBody = findViewById(R.id.usageBody)
+        ivUsageChevron = findViewById(R.id.ivUsageChevron)
+        cardUsage = findViewById(R.id.cardUsage)
+
+        // Mặc định thu gọn; bấm vào thẻ để mở rộng / thu gọn
+        setUsageExpanded(savedInstanceState?.getBoolean("usage_expanded") ?: false, animate = false)
+        cardUsage.setOnClickListener { setUsageExpanded(!usageExpanded, animate = true) }
 
         btnToggle.setOnClickListener {
             if (LocationService.state.running) {
@@ -128,6 +146,22 @@ class MainActivity : AppCompatActivity() {
         renderUsage()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("usage_expanded", usageExpanded)
+    }
+
+    private fun setUsageExpanded(expanded: Boolean, animate: Boolean) {
+        if (animate) TransitionManager.beginDelayedTransition(cardUsage.parent as ViewGroup, AutoTransition())
+        usageExpanded = expanded
+        usageBody.visibility = if (expanded) View.VISIBLE else View.GONE
+        tvUsageSummary.visibility = if (expanded) View.GONE else View.VISIBLE
+        ivUsageChevron.contentDescription = if (expanded) "Thu gọn" else "Mở rộng"
+        val target = if (expanded) 180f else 0f
+        if (animate) ivUsageChevron.animate().rotation(target).setDuration(200).start()
+        else ivUsageChevron.rotation = target
+    }
+
     private fun formatBytes(b: Long): String = when {
         b < 1024 -> "$b B"
         b < 1024 * 1024 -> String.format(Locale("vi", "VN"), "%.0f KB", b / 1024.0)
@@ -138,6 +172,7 @@ class MainActivity : AppCompatActivity() {
         val u = OsmClient.usage()
         val day = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date())
         tvUsageTitle.text = "Dữ liệu OSM hôm nay ($day)"
+        tvUsageSummary.text = "${u.totalReq} request · ${formatBytes(u.totalBytes)}"
         tvReqCount.text = u.totalReq.toString()
         tvBytes.text = formatBytes(u.totalBytes)
         val at = if (u.updatedAt == 0L) "chưa có request nào"
