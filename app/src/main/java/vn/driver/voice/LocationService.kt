@@ -278,7 +278,7 @@ class LocationService : Service() {
 
     /**
      * Thứ tự ưu tiên:
-     * 1) đường/ngõ/ngách đang đi hoặc gần nhất (<= 300 m)
+     * 1) đường/ngõ/ngách đang đi hoặc gần nhất (<= 300 m), kèm ", gần Y" nếu có địa danh gần (xem mức 3)
      * 2) tên vị trí hiện tại (tòa nhà, công viên, khu đô thị... đang chứa vị trí)
      * 3) gần cơ quan, trường học, bệnh viện, tòa nhà văn phòng (<= 500 m)
      *    hoặc siêu thị, trung tâm thương mại, chợ, cây xăng, bảo tàng, danh lam... (<= 300 m)
@@ -301,7 +301,11 @@ class LocationService : Service() {
             OsmClient.nearestRoad(lat, lon, ROAD_RADIUS_M)?.let {
                 val name = roadName(it.name)
                 val msg = if (it.distanceM <= 40 && acc <= 60) "Đang đi trên $name" else "Gần $name"
-                return Pair(msg, null)
+                // Ghép thêm địa danh gần nhất: "Đang đi trên đường X, gần Y".
+                // Dữ liệu địa danh nằm chung ô với đường nên không tốn thêm request.
+                val near = try { OsmClient.nearestLandmark(lat, lon) } catch (_: Exception) { null }
+                val tail = if (near != null && !near.name.equals(it.name, ignoreCase = true)) ", gần ${near.name}" else ""
+                return Pair(msg + tail, null)
             }
             roadKnown = true
         } catch (e: Exception) { fail(e) }

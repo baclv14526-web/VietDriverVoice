@@ -40,7 +40,7 @@ class HttpException(val code: Int, val retryAfterMs: Long?, message: String) : I
 /**
  * Truy vấn OpenStreetMap theo hướng TIẾT KIỆM số lần gọi:
  *  - Tải dữ liệu theo "ô" (tile ~1 km) rồi tính tên đường/địa danh ngay trên máy.
- *  - Ô dữ liệu lưu bộ nhớ + ổ đĩa (30 ngày): đứng yên hoặc đi lại tuyến quen thuộc = 0 lần gọi.
+ *  - Ô dữ liệu (đường + địa danh trong 1 request) lưu bộ nhớ + ổ đĩa (30 ngày): đứng yên hoặc đi lại tuyến quen thuộc = 0 lần gọi.
  *  - Tên phường cache theo ô nhỏ (90 ngày).
  *  - Giãn cách tối thiểu giữa các lần gọi, tự "nghỉ" máy chủ lỗi (backoff tăng dần, tôn trọng Retry-After).
  */
@@ -131,6 +131,7 @@ object OsmClient {
             // Dọn cache cũ quá 90 ngày, giữ tối đa 200 file
             val now = System.currentTimeMillis()
             d.listFiles()?.forEach { if (now - it.lastModified() > WARD_TTL) it.delete() }
+            d.listFiles()?.forEach { if (it.name.startsWith("r_") || it.name.startsWith("l_") || it.name.startsWith("l2_")) it.delete() }
             d.listFiles()?.sortedBy { it.lastModified() }?.let { l ->
                 if (l.size > 200) l.take(l.size - 200).forEach { it.delete() }
             }
@@ -268,43 +269,12 @@ object OsmClient {
         return hypot(ax + t * dx, ay + t * dy)
     }
 
-    // ---------- Ô dữ liệu đường ----------
+    // ---------- Ô dữ liệu: đường + địa danh lấy chung trong MỘT request ----------
     private class Road(val name: String, val pts: DoubleArray)   // lat0,lon0,lat1,lon1,...
     private class Poi(val name: String, val lat: Double, val lon: Double, val radius: Int)
+    private class Tile(val roads: List<Road>, val pois: List<Poi>)
 
     private fun tileIdx(v: Double, size: Double) = floor(v / size).toInt()
-
-    @Suppress("UNCHECKED_CAST")
-    private fun roadTile(lat: Double, lon: Double): List<Road> {
-        val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
-        val key = "r_${ty}_$tx"
-        (mem[key] as? List<Road>)?.let { return it }
-        val json = readJson(key, ROAD_TTL) ?: run {
-            val s = ty * TILE - ROAD_MARGIN; val w = tx * TILE - ROAD_MARGIN
-            val n = (ty + 1) * TILE + ROAD_MARGIN; val e = (tx + 1) * TILE + ROAD_MARGIN
-            val q = "[out:json][timeout:25];" +
-                "way[\"highway\"][\"name\"]" +
-                "[\"highway\"!~\"footway|path|steps|cycleway|pedestrian|track|corridor|bridleway|proposed|construction|platform\"]" +
-                "($s,$w,$n,$e);out tags geom;"
-            overpass(q).also { writeDisk(key, it.toString()) }
-        }
-        val roads = ArrayList<Road>()
-        val els = json.optJSONArray("elements")
-        if (els != null) for (i in 0 until els.length()) {
-            val el = els.getJSONObject(i)
-            val name = el.optJSONObject("tags")?.optString("name").orEmpty()
-            val g = el.optJSONArray("geometry") ?: continue
-            if (name.isEmpty()) continue
-            val pts = ArrayList<Double>()
-            for (j in 0 until g.length()) {
-                val p = g.optJSONObject(j) ?: continue
-                pts.add(p.getDouble("lat")); pts.add(p.getDouble("lon"))
-            }
-            if (pts.size >= 2) roads.add(Road(name, pts.toDoubleArray()))
-        }
-        mem[key] = roads
-        return roads
-    }
 
     private val GROUP_500_AMENITY = setOf(
         "hospital", "clinic", "school", "university", "college", "kindergarten",
@@ -320,16 +290,19 @@ object OsmClient {
         return if (big) 500 else 300
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun poiTile(lat: Double, lon: Double): List<Poi> {
+    private fun tile(lat: Double, lon: Double): Tile {
         val ty = tileIdx(lat, TILE); val tx = tileIdx(lon, TILE)
-        val key = "l2_${ty}_$tx"
-        (mem[key] as? List<Poi>)?.let { return it }
+        val key = "t_${ty}_$tx"
+        (mem[key] as? Tile)?.let { return it }
         val json = readJson(key, ROAD_TTL) ?: run {
             val s = ty * TILE - POI_MARGIN; val w = tx * TILE - POI_MARGIN
             val n = (ty + 1) * TILE + POI_MARGIN; val e = (tx + 1) * TILE + POI_MARGIN
             val b = "($s,$w,$n,$e)"
-            val q = "[out:json][timeout:25];(" +
+            val q = "[out:json][timeout:25];" +
+                // đường, ngõ, ngách có tên
+                "way[\"highway\"][\"name\"]" +
+                "[\"highway\"!~\"footway|path|steps|cycleway|pedestrian|track|corridor|bridleway|proposed|construction|platform\"]$b->.r;" +
+                "(" +
                 // cơ quan, trường học, bệnh viện... + chợ, cây xăng, nơi thờ tự, bến xe, rạp...
                 "nwr[\"name\"][\"amenity\"~\"hospital|clinic|school|university|college|kindergarten|townhall|police|fire_station|courthouse|post_office|bank|library|marketplace|fuel|theatre|cinema|bus_station|place_of_worship\"]$b;" +
                 // siêu thị, trung tâm thương mại
@@ -343,9 +316,12 @@ object OsmClient {
                 // ga tàu, tháp, đèn hải đăng
                 "nwr[\"name\"][\"railway\"=\"station\"]$b;" +
                 "nwr[\"name\"][\"man_made\"~\"tower|lighthouse\"]$b;" +
-                ");out tags center;"
+                ")->.p;" +
+                ".r out tags geom;" +
+                ".p out tags center;"
             overpass(q).also { writeDisk(key, it.toString()) }
         }
+        val roads = ArrayList<Road>()
         val pois = ArrayList<Poi>()
         val els = json.optJSONArray("elements")
         if (els != null) for (i in 0 until els.length()) {
@@ -353,16 +329,28 @@ object OsmClient {
             val tags = el.optJSONObject("tags") ?: continue
             val name = tags.optString("name")
             if (name.isEmpty()) continue
-            val r = poiRadius(tags)
-            if (el.has("lat")) {
-                pois.add(Poi(name, el.getDouble("lat"), el.getDouble("lon"), r))
+            val g = el.optJSONArray("geometry")
+            if (g != null) {
+                if (!tags.has("highway")) continue
+                val pts = ArrayList<Double>()
+                for (j in 0 until g.length()) {
+                    val p = g.optJSONObject(j) ?: continue
+                    pts.add(p.getDouble("lat")); pts.add(p.getDouble("lon"))
+                }
+                if (pts.size >= 2) roads.add(Road(name, pts.toDoubleArray()))
             } else {
-                val c = el.optJSONObject("center") ?: continue
-                pois.add(Poi(name, c.getDouble("lat"), c.getDouble("lon"), r))
+                val r = poiRadius(tags)
+                if (el.has("lat")) {
+                    pois.add(Poi(name, el.getDouble("lat"), el.getDouble("lon"), r))
+                } else {
+                    val c = el.optJSONObject("center") ?: continue
+                    pois.add(Poi(name, c.getDouble("lat"), c.getDouble("lon"), r))
+                }
             }
         }
-        mem[key] = pois
-        return pois
+        val t = Tile(roads, pois)
+        mem[key] = t
+        return t
     }
 
     // ---------- Ô dữ liệu vùng có tên (tòa nhà, công viên, khu đô thị...) ----------
@@ -434,7 +422,7 @@ object OsmClient {
     @Synchronized
     fun nearestRoad(lat: Double, lon: Double, radius: Int = 300): Place? {
         var best: Place? = null
-        for (r in roadTile(lat, lon)) {
+        for (r in tile(lat, lon).roads) {
             var d = Double.MAX_VALUE
             if (r.pts.size == 2) {
                 d = distToSegment(lat, lon, r.pts[0], r.pts[1], r.pts[0], r.pts[1])
@@ -466,7 +454,7 @@ object OsmClient {
     @Synchronized
     fun nearestLandmark(lat: Double, lon: Double): Place? {
         var best: Place? = null
-        for (p in poiTile(lat, lon)) {
+        for (p in tile(lat, lon).pois) {
             val d = distToSegment(lat, lon, p.lat, p.lon, p.lat, p.lon)
             val cur = best
             if (d <= p.radius && (cur == null || d < cur.distanceM)) best = Place(p.name, d)
